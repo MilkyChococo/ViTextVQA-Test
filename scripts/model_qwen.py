@@ -8,6 +8,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from time import perf_counter
 
 from model import (
     build_cse_payload,
@@ -137,6 +138,7 @@ def main() -> None:
     if not config.image_path.exists():
         raise FileNotFoundError(f"Image not found: {config.image_path}")
 
+    query_start = perf_counter()
     if args.cse_json:
         cse_json_path = Path(args.cse_json)
         if not cse_json_path.exists():
@@ -150,6 +152,7 @@ def main() -> None:
         max_subgraphs=args.max_subgraphs,
         max_nodes_per_subgraph=args.max_nodes_per_subgraph,
     )
+    retrieval_ms = None if args.cse_json else (perf_counter() - query_start) * 1000
     crop_paths = collect_crop_paths(
         context_nodes,
         image_path=config.image_path,
@@ -169,10 +172,13 @@ def main() -> None:
         temperature=args.temperature,
     )
 
+    end_to_end_ms = (perf_counter() - query_start) * 1000
     output_path = Path(args.output) if args.output else default_output_path(config, args.model, args.query)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "query": args.query,
+        "retrieval_latency_ms": retrieval_ms,
+        "end_to_end_latency_ms": end_to_end_ms,
         "model": args.model,
         "image_id": config.image_id,
         "image_path": str(config.image_path),
@@ -198,6 +204,7 @@ def main() -> None:
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"query={args.query}")
+    print(f"retrieval_latency_ms={retrieval_ms} end_to_end_latency_ms={end_to_end_ms:.2f}")
     print(f"model={args.model}")
     print(f"image_path={config.image_path}")
     print(f"cse_json={cse_json_path}")

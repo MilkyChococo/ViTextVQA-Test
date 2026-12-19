@@ -10,6 +10,7 @@ import os
 import sys
 from collections import OrderedDict
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -45,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-nodes", type=int, default=100, help="Maximum nodes in each subgraph.")
     parser.add_argument("--max-edges", type=int, default=200, help="Maximum edges in each subgraph.")
     parser.add_argument("--max-subgraphs", type=int, default=2, help="Maximum retrieved subgraphs to include.")
-    parser.add_argument("--max-nodes-per-subgraph", type=int, default=3, help="Maximum nodes per subgraph.")
+    parser.add_argument("--max-nodes-per-subgraph", type=int, default=4, help="Maximum nodes per subgraph.")
     parser.add_argument("--max-crops", type=int, default=4, help="Maximum node crop images to attach. Use 0 to attach all selected node crops.")
     parser.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature.")
     parser.add_argument("--max-new-tokens", type=int, default=256, help="Maximum newly generated tokens.")
@@ -199,6 +200,10 @@ def main() -> None:
     failed = 0
     fallback = 0
     progress_bar = tqdm(annotations, desc="RunTestQwen", unit="question")
+    latency_path = output_path.with_suffix(".latency.jsonl")
+    latency_path.parent.mkdir(parents=True, exist_ok=True)
+    if not (args.resume and output_path.exists()):
+        latency_path.write_text("", encoding="utf-8")
     for ann in progress_bar:
         ann_id = int(ann["id"])
         image_id = str(ann["image_id"])
@@ -209,6 +214,7 @@ def main() -> None:
             progress_bar.set_postfix(processed=processed, fallback=fallback, skipped=skipped, failed=failed)
             continue
 
+        query_start = perf_counter()
         image_filename = image_filename_lookup.get(image_id, f"{image_id}.jpg")
         config = GraphConfig(
             repo_root=repo_root,
@@ -303,6 +309,7 @@ def main() -> None:
                 max_subgraphs=args.max_subgraphs,
                 max_nodes_per_subgraph=args.max_nodes_per_subgraph,
             )
+            retrieval_ms = (perf_counter() - query_start) * 1000
             crop_paths = collect_crop_paths(
                 context_nodes,
                 image_path=config.image_path,
@@ -346,6 +353,15 @@ def main() -> None:
                     f"pipeline_error={type(exc).__name__}: {exc} "
                     f"fallback_error={type(fallback_exc).__name__}: {fallback_exc}"
                 )
+        else:
+            end_to_end_ms = (perf_counter() - query_start) * 1000
+            with latency_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps({
+                    "annotation_id": ann_id,
+                    "image_id": image_id,
+                    "retrieval_latency_ms": retrieval_ms,
+                    "end_to_end_latency_ms": end_to_end_ms,
+                }) + "\n")
         finally:
             cleanup_runtime_crops(crop_paths, runtime_crops_dir)
             crop_paths = []
