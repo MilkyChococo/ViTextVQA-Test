@@ -27,7 +27,8 @@ from model import (
 from model_qwen import DEFAULT_QWEN_MODEL_NAME, generate_with_qwen, init_qwen_model
 from process.text_preprocess import preprocess_query_text
 from utils.config import GraphConfig
-from utils.prompts import build_image_only_prompt, build_vlm_prompt
+from utils.efficiency import peak_memory, start_memory_measurement
+from utils.prompts import build_image_only_prompt, build_vlm_prompt, count_context_tokens
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -214,6 +215,7 @@ def main() -> None:
             progress_bar.set_postfix(processed=processed, fallback=fallback, skipped=skipped, failed=failed)
             continue
 
+        devices = start_memory_measurement()
         query_start = perf_counter()
         image_filename = image_filename_lookup.get(image_id, f"{image_id}.jpg")
         config = GraphConfig(
@@ -360,6 +362,8 @@ def main() -> None:
                     "annotation_id": ann_id,
                     "image_id": image_id,
                     "retrieval_latency_ms": retrieval_ms,
+                    "retrieved_context_tokens": count_context_tokens(qwen_processor.tokenizer, context_nodes),
+                    **peak_memory(devices),
                     "end_to_end_latency_ms": end_to_end_ms,
                 }) + "\n")
         finally:

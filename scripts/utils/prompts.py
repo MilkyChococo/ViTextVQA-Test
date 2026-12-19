@@ -6,6 +6,19 @@ from typing import Any
 from spatial_graph.io_utils import fix_mojibake
 
 
+def format_context_nodes(context_nodes: list[dict[str, Any]]) -> str:
+    return "\n".join(
+        f"{index}. node_id={node['node_id']} | subgraph={node['subgraph_rank']} | "
+        f"score={node['final_score']:.4f} | rel={node['rel']:.4f} | bbox={node['bbox']} | "
+        f"text={node['text']}"
+        for index, node in enumerate(context_nodes, start=1)
+    )
+
+
+def count_context_tokens(tokenizer: Any, context_nodes: list[dict[str, Any]]) -> int:
+    return len(tokenizer.encode(format_context_nodes(context_nodes), add_special_tokens=False))
+
+
 def build_vlm_prompt(query: str, context_nodes: list[dict[str, Any]], crop_paths: list[tuple[str, Path]]) -> str:
     lines: list[str] = []
 
@@ -73,12 +86,7 @@ def build_vlm_prompt(query: str, context_nodes: list[dict[str, Any]], crop_paths
     if not context_nodes:
         lines.append("- No OCR nodes retrieved.")
     else:
-        for index, node in enumerate(context_nodes, start=1):
-            lines.append(
-                f"{index}. node_id={node['node_id']} | subgraph={node['subgraph_rank']} | "
-                f"score={node['final_score']:.4f} | rel={node['rel']:.4f} | bbox={node['bbox']} | "
-                f"text={node['text']}"
-            )
+        lines.append(format_context_nodes(context_nodes))
 
     lines.append("")
     lines.append("FINAL ANSWER (concise, no explanation):")

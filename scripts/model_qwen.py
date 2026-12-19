@@ -20,7 +20,8 @@ from model import (
     sanitize_model_name,
 )
 from utils.config import GraphConfig
-from utils.prompts import build_vlm_prompt
+from utils.efficiency import peak_memory, start_memory_measurement
+from utils.prompts import build_vlm_prompt, count_context_tokens
 
 
 DEFAULT_QWEN_MODEL_NAME = "Qwen/Qwen2.5-VL-7B-Instruct"
@@ -138,6 +139,7 @@ def main() -> None:
     if not config.image_path.exists():
         raise FileNotFoundError(f"Image not found: {config.image_path}")
 
+    devices = start_memory_measurement()
     query_start = perf_counter()
     if args.cse_json:
         cse_json_path = Path(args.cse_json)
@@ -178,6 +180,8 @@ def main() -> None:
     payload = {
         "query": args.query,
         "retrieval_latency_ms": retrieval_ms,
+        "retrieved_context_tokens": count_context_tokens(processor.tokenizer, context_nodes),
+        **peak_memory(devices),
         "end_to_end_latency_ms": end_to_end_ms,
         "model": args.model,
         "image_id": config.image_id,
