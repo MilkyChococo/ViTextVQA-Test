@@ -65,24 +65,32 @@ def summarize(annotations, latency_path, builds=None):
                 raise ValueError(f"Annotation {key} does not match this test split")
             records[key] = row  # Last measurement wins on retries.
     if not records:
-        raise ValueError("No successful CSE questions in this log")
+        raise ValueError("No successful questions in this log")
 
     rows = list(records.values())
+    modes = {r.get("mode", "cse") for r in rows}
+    if len(modes) != 1:
+        raise ValueError("Use separate latency logs for each method")
+    model_only = modes == {"model_only"}
+    if model_only and builds is not None:
+        raise ValueError("Omit --preprocessing for model_only")
     images = {str(r["image_id"]) for r in rows}
     tokens = [r["retrieved_context_tokens"] for r in rows if r.get("retrieved_context_tokens") is not None]
     peaks = [r["peak_gpu_memory_mib"] for r in rows if r.get("peak_gpu_memory_mib") is not None]
     online = mean(r["end_to_end_latency_ms"] for r in rows)
     report = {
         "test_questions": len(expected),
-        "measured_cse_questions": len(rows),
+        "measured_model_only_questions" if model_only else "measured_cse_questions": len(rows),
         "measured_images": len(images),
         "questions_with_context_tokens": len(tokens),
         "mean_retrieved_context_tokens": mean(tokens) if tokens else None,
         "questions_with_gpu_memory": len(peaks),
         "online_peak_gpu_memory_mib": max(peaks, default=None),
-        "mean_retrieval_latency_ms": mean(r["retrieval_latency_ms"] for r in rows),
+        "mean_retrieval_latency_ms": None if model_only else mean(r["retrieval_latency_ms"] for r in rows),
         "mean_end_to_end_latency_ms": online,
     }
+    if model_only:
+        report["amortized_latency_ms_per_question"] = online
     if builds is not None:
         # Restrict the random sample to images represented in this online log.
         sample = {str(b["image_id"]): b for b in builds["rows"] if str(b["image_id"]) in images}

@@ -18,6 +18,7 @@ import os
 import sys
 from collections import OrderedDict
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,7 @@ from model_qwen import DEFAULT_QWEN_MODEL_NAME, generate_with_qwen, init_qwen_mo
 from process.text_preprocess import preprocess_query_text  # noqa: E402
 from spatial_graph.io_utils import load_rows  # noqa: E402
 from utils.config import GraphConfig  # noqa: E402
+from utils.efficiency import peak_memory, start_memory_measurement  # noqa: E402
 from utils.prompts import build_image_only_prompt, build_ocr_prompt, build_vlm_prompt  # noqa: E402
 
 from cse_no_hub import MODE as CSE_NO_HUB_MODE  # noqa: E402
@@ -367,6 +369,13 @@ def main() -> None:
     qwen_model, qwen_processor = init_qwen_model(args.model)
     graph_cache: OrderedDict[str, tuple[dict[str, Any], np.ndarray, np.ndarray]] = OrderedDict()
 
+    latency_path = None
+    if args.mode == "model_only":
+        latency_path = output_path.with_suffix(".latency.jsonl")
+        latency_path.parent.mkdir(parents=True, exist_ok=True)
+        if not args.resume or not output_path.exists():
+            latency_path.write_text("", encoding="utf-8")
+
     processed = 0
     skipped = 0
     failed = 0
@@ -381,6 +390,9 @@ def main() -> None:
             progress_bar.set_postfix(processed=processed, skipped=skipped, failed=failed)
             continue
 
+        if latency_path is not None:
+            devices = start_memory_measurement()
+            query_start = perf_counter()
         image_filename = image_filename_lookup.get(image_id, f"{image_id}.jpg")
         config = GraphConfig(
             repo_root=repo_root,
@@ -423,12 +435,27 @@ def main() -> None:
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
             )
+            if latency_path is not None:
+                end_to_end_ms = (perf_counter() - query_start) * 1000
+                metrics = {
+                    "mode": args.mode,
+                    "annotation_id": ann_id,
+                    "image_id": image_id,
+                    "retrieval_latency_ms": None,
+                    "retrieved_context_tokens": 0,
+                    **peak_memory(devices),
+                    "end_to_end_latency_ms": end_to_end_ms,
+                }
             answer_by_ann_id[ann_id] = answer
             processed += 1
         except Exception as exc:
             answer_by_ann_id[ann_id] = ""
             failed += 1
             print(f"[FAIL] ann_id={ann_id} image_id={image_id} mode={args.mode} {type(exc).__name__}: {exc}")
+        else:
+            if latency_path is not None:
+                with latency_path.open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(metrics) + "\n")
         finally:
             cleanup_runtime_crops(crop_paths, runtime_crops_dir)
             clear_runtime_memory()
@@ -448,6 +475,8 @@ def main() -> None:
     print(f"skipped={skipped}")
     print(f"failed={failed}")
     print(f"output={output_path}")
+    if latency_path is not None:
+        print(f"latency={latency_path}")
 
 
 if __name__ == "__main__":
