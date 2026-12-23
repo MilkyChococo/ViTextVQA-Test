@@ -72,9 +72,9 @@ def summarize(annotations, latency_path, builds=None):
     if len(modes) != 1:
         raise ValueError("Use separate latency logs for each method")
     mode = modes.pop()
-    model_only = mode == "model_only"
-    if model_only and builds is not None:
-        raise ValueError("Omit --preprocessing for model_only")
+    no_retrieval = mode in {"model_only", "model_ocr"}
+    if no_retrieval and builds is not None:
+        raise ValueError(f"Omit --preprocessing for {mode}")
     images = {str(r["image_id"]) for r in rows}
     tokens = [r["retrieved_context_tokens"] for r in rows if r.get("retrieved_context_tokens") is not None]
     peaks = [r["peak_gpu_memory_mib"] for r in rows if r.get("peak_gpu_memory_mib") is not None]
@@ -87,7 +87,7 @@ def summarize(annotations, latency_path, builds=None):
         "mean_retrieved_context_tokens": mean(tokens) if tokens else None,
         "questions_with_gpu_memory": len(peaks),
         "online_peak_gpu_memory_mib": max(peaks, default=None),
-        "mean_retrieval_latency_ms": None if model_only else mean(r["retrieval_latency_ms"] for r in rows),
+        "mean_retrieval_latency_ms": None if no_retrieval else mean(r["retrieval_latency_ms"] for r in rows),
         "mean_end_to_end_latency_ms": online,
     }
     if mode == "topk_ocr":
@@ -101,7 +101,7 @@ def summarize(annotations, latency_path, builds=None):
             mean_evidence_nodes=mean(r["evidence_nodes"] for r in rows),
             mean_evidence_crops=mean(r["evidence_crops"] for r in rows),
         )
-    if model_only:
+    if no_retrieval:
         report["amortized_latency_ms_per_question"] = online
     if builds is not None:
         # Restrict the random sample to images represented in this online log.

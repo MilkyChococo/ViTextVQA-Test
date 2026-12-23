@@ -109,7 +109,18 @@ def build_image_only_prompt(query: str) -> str:
     return "\n".join(lines)
 
 
-def build_ocr_prompt(query: str, ocr_rows: list[dict[str, Any]], max_ocr_lines: int = 80) -> str:
+def format_ocr_context(ocr_rows: list[dict[str, Any]], max_ocr_lines: int | None = None) -> str:
+    lines = []
+    for index, row in enumerate(ocr_rows[:max_ocr_lines], start=1):
+        text = fix_mojibake(" ".join(str(row.get("text", "")).split()))
+        if len(text) > 160:
+            text = text[:157] + "..."
+        if text:
+            lines.append(f"{index}. {text}")
+    return "\n".join(lines)
+
+
+def build_ocr_prompt(query: str, ocr_context: str) -> str:
     lines: list[str] = []
     lines.append("You are a Visual Question Answering assistant for Vietnamese questions.")
     lines.append("Answer briefly and directly, using only the provided image and OCR text.")
@@ -118,15 +129,7 @@ def build_ocr_prompt(query: str, ocr_rows: list[dict[str, Any]], max_ocr_lines: 
     lines.append(f"Question: {fix_mojibake(query)}")
     lines.append("")
     lines.append("OCR TEXT:")
-    if not ocr_rows:
-        lines.append("- No OCR text available.")
-    else:
-        for index, row in enumerate(ocr_rows[:max_ocr_lines], start=1):
-            text = fix_mojibake(" ".join(str(row.get("text", "")).split()))
-            if len(text) > 160:
-                text = text[:157] + "..."
-            if text:
-                lines.append(f"{index}. {text}")
+    lines.append(ocr_context or "- No OCR text available.")
     lines.append("")
     lines.append("FINAL ANSWER:")
     return "\n".join(lines)

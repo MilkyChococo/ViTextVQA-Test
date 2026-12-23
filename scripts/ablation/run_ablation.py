@@ -51,7 +51,8 @@ from utils.prompts import (  # noqa: E402
     build_image_only_prompt,
     build_ocr_prompt,
     build_vlm_prompt,
-    count_context_tokens,
+    format_context_nodes,
+    format_ocr_context,
 )
 
 from cse_no_hub import MODE as CSE_NO_HUB_MODE  # noqa: E402
@@ -93,7 +94,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-subgraphs", type=int, default=2)
     parser.add_argument("--max-nodes-per-subgraph", type=int, default=4)
     parser.add_argument("--max-crops", type=int, default=4)
-    parser.add_argument("--max-ocr-lines", type=int, default=80)
+    parser.add_argument(
+        "--max-ocr-lines", type=int,
+        help="Limit model_ocr to the first N OCR rows (default: all rows).",
+    )
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--output", default=None)
@@ -104,6 +108,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clip-retrieval-device", default="cuda")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.max_ocr_lines is not None and args.max_ocr_lines < 0:
+        parser.error("--max-ocr-lines must be non-negative")
     if args.top_k is None:
         args.top_k = MODES[args.mode].get("default_top_k", 5)
     if args.mode == "topk_ocr" and (args.top_k < 1 or args.max_crops < 1):
@@ -359,7 +365,7 @@ def main() -> None:
     graph_cache: OrderedDict[str, tuple[dict[str, Any], np.ndarray, np.ndarray]] = OrderedDict()
 
     latency_path = None
-    if args.mode in {"model_only", "topk_ocr"}:
+    if args.mode in {"model_only", "model_ocr", "topk_ocr"}:
         latency_path = output_path.with_suffix(".latency.jsonl")
         latency_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.resume or not output_path.exists():
@@ -390,6 +396,7 @@ def main() -> None:
             output_root=graph_root,
         )
         context_nodes = []
+        ocr_context = ""
         retrieval_ms = None
         crop_paths: list[tuple[str, Path]] = []
         runtime_crops_dir = config.output_dir / f"ablation_{mode['name']}_runtime_crops"
@@ -425,7 +432,8 @@ def main() -> None:
                 prompt = build_vlm_prompt(question, context_nodes, crop_paths, flat_ocr=args.mode == "topk_ocr")
             elif mode["strategy"] == "ocr_text":
                 rows = load_rows(config.ocr_jsonl_path) if config.ocr_jsonl_path.exists() else []
-                prompt = build_ocr_prompt(question, rows, max_ocr_lines=args.max_ocr_lines)
+                ocr_context = format_ocr_context(rows, args.max_ocr_lines)
+                prompt = build_ocr_prompt(question, ocr_context)
             else:
                 prompt = build_image_only_prompt(question)
             answer = generate_with_qwen(
@@ -439,14 +447,16 @@ def main() -> None:
             )
             if latency_path is not None:
                 end_to_end_ms = (perf_counter() - query_start) * 1000
+                context = format_context_nodes(context_nodes) if context_nodes else ocr_context
+                context_tokens = len(qwen_processor.tokenizer.encode(
+                    context, add_special_tokens=False
+                )) if context else 0
                 metrics = {
                     "mode": args.mode,
                     "annotation_id": ann_id,
                     "image_id": image_id,
                     "retrieval_latency_ms": retrieval_ms,
-                    "retrieved_context_tokens": count_context_tokens(
-                        qwen_processor.tokenizer, context_nodes
-                    ) if context_nodes else 0,
+                    "retrieved_context_tokens": context_tokens,
                     **peak_memory(devices),
                     "end_to_end_latency_ms": end_to_end_ms,
                 }
