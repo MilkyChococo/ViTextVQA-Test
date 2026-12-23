@@ -1,4 +1,29 @@
-"""Measure PyTorch allocations separately on each CUDA device."""
+"""Measure pipeline stages and PyTorch allocations on each CUDA device."""
+
+from time import perf_counter
+
+
+class StageTimer:
+    """Record consecutive, non-overlapping stages of one graph build."""
+
+    def __init__(self, devices):
+        self.devices = devices
+        self.timings = {}
+        self.started = self.previous = perf_counter()
+
+    def finish(self, stage: str, *, synchronize: bool = False) -> None:
+        if synchronize and self.devices:
+            import torch
+
+            for device in self.devices:
+                torch.cuda.synchronize(device)
+        now = perf_counter()
+        self.timings[f"{stage}_ms"] = (now - self.previous) * 1000
+        self.previous = now
+
+    @property
+    def total_ms(self) -> float:
+        return (self.previous - self.started) * 1000
 
 
 def start_memory_measurement():

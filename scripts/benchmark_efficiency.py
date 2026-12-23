@@ -1,4 +1,4 @@
-"""Sample offline graph construction and summarize ViTextVQA CSE latency logs."""
+"""Benchmark indexing from existing OCR and summarize ViTextVQA latency logs."""
 
 import argparse
 import json
@@ -6,50 +6,123 @@ import random
 from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
-from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEST = ROOT / "vitextvqa/ViTextVQA_images/ViTextVQA_test.json"
 DEFAULT_LOG = ROOT / "outputs/predictions/vitextvqa_test_qwen.latency.jsonl"
 
 
-def measure_builds(args, images):
+def load_checkpoint(path, metadata):
+    rows = {}
+    with path.open("r+b") as log:
+        header = log.readline()
+        if not header.endswith(b"\n") or json.loads(header) != metadata:
+            raise ValueError(f"Incompatible checkpoint: {path}. Use a new --output.")
+        while True:
+            offset = log.tell()
+            line = log.readline()
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                # Only a partial final write is safe to discard.
+                log.truncate(offset)
+                break
+            row = json.loads(line)
+            rows[row["image_id"]] = row
+    return rows
+
+
+def measure_builds(args, images, output):
+    from PIL import Image
+    from tqdm import tqdm
+
     from encode.embeddings import init_embedding_models, resolve_device
     from spatial_graph.pipeline import run_pipeline
     from utils.config import GraphConfig
-    from utils.efficiency import peak_memory, start_memory_measurement
-    from tqdm import tqdm
+    from utils.efficiency import StageTimer, peak_memory, start_memory_measurement
 
+    if not images:
+        raise ValueError("No images in test annotations")
     if args.sample_size < 1:
         raise ValueError("sample-size must be positive")
-    sample = random.Random(args.seed).sample(sorted(images), min(args.sample_size, len(images)))
-    for image_id in sample:
+    size = len(images) if args.all else min(args.sample_size, len(images))
+    sample = random.Random(args.seed).sample(sorted(images), size)
+    template = GraphConfig(repo_root=ROOT)
+    device = resolve_device(args.device)
+    gpu_names = []
+    if device == "cuda":
+        import torch
+
+        gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    metadata = {
+        "seed": args.seed,
+        "device": device,
+        "gpu_names": gpu_names,
+        "test_json": str(args.test_json.resolve()),
+        "image_root": str(args.image_root.resolve()),
+        "ocr_root": str(args.ocr_root.resolve()),
+        "text_embedding_model": template.text_embedding_model,
+        "image_embedding_model": template.image_embedding_model,
+        "embedding_batch_size": template.embed_batch_size,
+        "scope": "Precomputed OCR JSONL to enriched graph and artifacts; excludes OCR inference and model loading",
+        "sample": {key: images[key] for key in sample},
+    }
+    checkpoint = output.with_suffix(".checkpoint.jsonl")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    resume = args.resume and checkpoint.exists()
+    completed = load_checkpoint(checkpoint, metadata) if resume else {}
+    pending = [key for key in sample if key not in completed]
+    for image_id in pending:
         for path in (args.image_root / images[image_id], args.ocr_root / image_id / "ocr_results.jsonl"):
             if not path.is_file():
                 raise FileNotFoundError(path)
 
-    template = GraphConfig(repo_root=ROOT)
-    device = resolve_device(args.device)
-    models = init_embedding_models(
-        text_model_name=template.text_embedding_model,
-        image_model_name=template.image_embedding_model,
-        device=device,
-    )
-    results = []
+    if pending:
+        models = init_embedding_models(
+            text_model_name=template.text_embedding_model,
+            image_model_name=template.image_embedding_model,
+            device=device,
+        )
+    if not resume:
+        checkpoint.write_text(json.dumps(metadata) + "\n", encoding="utf-8")
+    print(f"checkpoint={checkpoint} resumed={len(completed)} remaining={len(pending)}")
     # Use a separate temporary directory per image to bound disk usage.
-    for image_id in tqdm(sample, desc="Benchmark graph builds"):
+    for image_id in tqdm(pending, initial=len(completed), total=size, desc="Benchmark graph builds"):
         with TemporaryDirectory() as tmp:
             config = GraphConfig(
                 repo_root=ROOT, image_id=image_id, image_filename=images[image_id],
                 image_root=args.image_root, ocr_root=args.ocr_root, output_root=Path(tmp),
                 preferred_device=args.device, save_visuals=False, save_node_crops=False,
             )
-            devices = start_memory_measurement()
-            started = perf_counter()
-            run_pipeline(config, preloaded_models=models)
-            elapsed = (perf_counter() - started) * 1000
-            results.append({"image_id": image_id, "graph_build_ms": elapsed, **peak_memory(devices)})
-    return {"seed": args.seed, "device": str(device), "rows": results}
+            devices = start_memory_measurement() if device == "cuda" else ()
+            timer = StageTimer(devices)
+            stats = run_pipeline(config, preloaded_models=models, timer=timer)
+            with Image.open(config.image_path) as image:
+                width, height = image.size
+            row = {
+                "image_id": image_id,
+                "image_width": width,
+                "image_height": height,
+                "num_ocr_regions": stats["raw_rows"],
+                "num_nodes": stats["merged_nodes"],
+                "num_edges": stats["spatial_edges"],
+                **timer.timings,
+                "graph_build_ms": timer.total_ms,
+                **peak_memory(devices),
+            }
+            with checkpoint.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(row) + "\n")
+            completed[image_id] = row
+
+    rows = [completed[key] for key in sample]
+    peaks = [r["peak_gpu_memory_mib"] for r in rows if r["peak_gpu_memory_mib"] is not None]
+    summary = {
+        "image_count": len(rows),
+        "peak_gpu_memory_mib": max(peaks, default=None),
+        **{f"mean_{k}": mean(r[k] for r in rows) for k in rows[0] if k.endswith("_ms") or k.startswith("num_")},
+    }
+    del metadata["sample"]
+    return {**metadata, "summary": summary, "rows": rows}
 
 
 def summarize(annotations, latency_path, builds=None):
@@ -130,7 +203,10 @@ def main():
     parser.add_argument("--test-json", type=Path, default=DEFAULT_TEST)
     parser.add_argument("--image-root", type=Path, default=DEFAULT_TEST.parent / "st_images")
     parser.add_argument("--ocr-root", type=Path, default=ROOT / "outputs/OCR_img")
-    parser.add_argument("--sample-size", type=int, default=100)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--sample-size", type=int, default=100)
+    selection.add_argument("--all", action="store_true", help="Benchmark every distinct test image.")
+    parser.add_argument("--resume", action="store_true", help="Continue from the per-image preprocessing checkpoint.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--latency", type=Path, default=DEFAULT_LOG)
@@ -145,8 +221,9 @@ def main():
             key = str(image["id"])
             if key in ids and image.get("filename"):
                 images[key] = image["filename"]
-        result = measure_builds(args, images)
         output = args.output or ROOT / "outputs/benchmark/preprocessing.json"
+        result = measure_builds(args, images, output)
+        print(json.dumps(result["summary"], indent=2))
     else:
         builds = json.loads(args.preprocessing.read_text(encoding="utf-8")) if args.preprocessing else None
         result = summarize(data["annotations"], args.latency, builds)

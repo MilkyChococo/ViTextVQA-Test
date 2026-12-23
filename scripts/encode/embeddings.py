@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image
 
 from utils.config import GraphConfig
+from utils.efficiency import StageTimer
 from spatial_graph.io_utils import crop_node_images
 
 
@@ -159,6 +160,7 @@ def attach_embeddings(
     image_path,
     device: str,
     preloaded_models: tuple[Any, Any, Any] | None = None,
+    timer: StageTimer | None = None,
 ) -> tuple[list[dict], np.ndarray, np.ndarray]:
     if preloaded_models is None:
         text_model = init_text_model(config.text_embedding_model, device)
@@ -173,11 +175,15 @@ def attach_embeddings(
         save_crops=config.save_node_crops,
         padding=config.crop_padding,
     )
+    if timer:
+        timer.finish("crop_preparation")
 
     text_embeddings = np.asarray(
         encode_text_embeddings(text_model, texts_for_embedding, batch_size=config.embed_batch_size),
         dtype=np.float32,
     )
+    if timer:
+        timer.finish("text_embedding", synchronize=True)
     image_embeddings = np.asarray(
         encode_image_embeddings(
             processor=clip_processor,
@@ -188,6 +194,9 @@ def attach_embeddings(
         ),
         dtype=np.float32,
     )
+
+    if timer:
+        timer.finish("visual_embedding", synchronize=True)
 
     for idx, node in enumerate(nodes):
         node["text_embedding_index"] = idx

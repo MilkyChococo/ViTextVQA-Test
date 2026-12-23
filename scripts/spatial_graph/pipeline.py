@@ -7,9 +7,9 @@ from process.text_preprocess import preprocess_node_texts
 from .edges import build_edges
 from .io_utils import load_rows, save_json, save_npy
 from .merge import merge_horizontally, merge_vertically, rows_to_base_nodes
-from .visualize import draw_overlay
 from encode.embeddings import attach_embeddings, build_nodes_for_json, resolve_device
 from utils.config import GraphConfig
+from utils.efficiency import StageTimer
 
 
 def build_graph_payload(config: GraphConfig, nodes: list[dict], edges: list[dict], device: str) -> dict:
@@ -38,18 +38,26 @@ def build_graph_payload(config: GraphConfig, nodes: list[dict], edges: list[dict
     }
 
 
-def run_pipeline(config: GraphConfig, preloaded_models: tuple | None = None) -> dict:
+def run_pipeline(
+    config: GraphConfig, preloaded_models: tuple | None = None, *, timer: StageTimer | None = None
+) -> dict:
     if not config.image_path.exists():
         raise FileNotFoundError(f"Image not found: {config.image_path}")
     if not config.ocr_jsonl_path.exists():
         raise FileNotFoundError(f"OCR results not found: {config.ocr_jsonl_path}")
 
     raw_rows = load_rows(config.ocr_jsonl_path)
+    if timer:
+        timer.finish("ocr_load")
     base_nodes = rows_to_base_nodes(raw_rows)
     horizontal_nodes = merge_horizontally(config, base_nodes)
     merged_nodes = merge_vertically(config, horizontal_nodes)
     edges = build_edges(config, merged_nodes)
+    if timer:
+        timer.finish("graph_construction")
     node_texts_for_embedding = preprocess_node_texts(config, merged_nodes)
+    if timer:
+        timer.finish("text_preprocessing")
 
     runtime_device = resolve_device(config.preferred_device)
     if config.build_embeddings:
@@ -60,6 +68,7 @@ def run_pipeline(config: GraphConfig, preloaded_models: tuple | None = None) -> 
             image_path=config.image_path,
             device=runtime_device,
             preloaded_models=preloaded_models,
+            timer=timer,
         )
     else:
         graph_nodes = merged_nodes
@@ -68,6 +77,8 @@ def run_pipeline(config: GraphConfig, preloaded_models: tuple | None = None) -> 
 
     json_nodes = build_nodes_for_json(graph_nodes)
     graph_payload = build_graph_payload(config, json_nodes, edges, device=runtime_device)
+    if timer:
+        timer.finish("graph_assembly")
     enriched_graph = enrich_graph_for_cse(
         graph=graph_payload,
         text_embeddings=text_embeddings,
@@ -76,6 +87,8 @@ def run_pipeline(config: GraphConfig, preloaded_models: tuple | None = None) -> 
         conf_text_weight=config.conf_text_weight,
         conf_image_weight=config.conf_image_weight,
     )
+    if timer:
+        timer.finish("graph_enrichment")
 
     save_json(config.artifacts_dir / "raw_rows.json", raw_rows)
     save_json(config.artifacts_dir / "base_nodes.json", base_nodes)
@@ -88,7 +101,11 @@ def run_pipeline(config: GraphConfig, preloaded_models: tuple | None = None) -> 
     save_json(config.graph_json_path, graph_payload)
     save_enriched_graph(enriched_graph, config.graph_enriched_path)
     if config.save_visuals:
+        from .visualize import draw_overlay
+
         draw_overlay(config.image_path, raw_rows, graph_nodes, edges, config.overlay_path)
+    if timer:
+        timer.finish("artifact_write", synchronize=True)
 
     return {
         "raw_rows": len(raw_rows),
