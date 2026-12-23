@@ -71,7 +71,8 @@ def summarize(annotations, latency_path, builds=None):
     modes = {r.get("mode", "cse") for r in rows}
     if len(modes) != 1:
         raise ValueError("Use separate latency logs for each method")
-    model_only = modes == {"model_only"}
+    mode = modes.pop()
+    model_only = mode == "model_only"
     if model_only and builds is not None:
         raise ValueError("Omit --preprocessing for model_only")
     images = {str(r["image_id"]) for r in rows}
@@ -80,7 +81,7 @@ def summarize(annotations, latency_path, builds=None):
     online = mean(r["end_to_end_latency_ms"] for r in rows)
     report = {
         "test_questions": len(expected),
-        "measured_model_only_questions" if model_only else "measured_cse_questions": len(rows),
+        f"measured_{mode}_questions": len(rows),
         "measured_images": len(images),
         "questions_with_context_tokens": len(tokens),
         "mean_retrieved_context_tokens": mean(tokens) if tokens else None,
@@ -89,6 +90,17 @@ def summarize(annotations, latency_path, builds=None):
         "mean_retrieval_latency_ms": None if model_only else mean(r["retrieval_latency_ms"] for r in rows),
         "mean_end_to_end_latency_ms": online,
     }
+    if mode == "topk_ocr":
+        budgets = {(r["top_k"], r["max_crops"]) for r in rows}
+        if len(budgets) != 1:
+            raise ValueError("Use a separate output file for each Top-K evidence budget")
+        top_k, max_crops = budgets.pop()
+        report.update(
+            top_k=top_k,
+            max_crops=max_crops,
+            mean_evidence_nodes=mean(r["evidence_nodes"] for r in rows),
+            mean_evidence_crops=mean(r["evidence_crops"] for r in rows),
+        )
     if model_only:
         report["amortized_latency_ms_per_question"] = online
     if builds is not None:

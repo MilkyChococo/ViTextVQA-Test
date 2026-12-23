@@ -7,24 +7,29 @@ from spatial_graph.io_utils import fix_mojibake
 
 
 def format_context_nodes(context_nodes: list[dict[str, Any]]) -> str:
-    return "\n".join(
-        f"{index}. node_id={node['node_id']} | subgraph={node['subgraph_rank']} | "
-        f"score={node['final_score']:.4f} | rel={node['rel']:.4f} | bbox={node['bbox']} | "
-        f"text={node['text']}"
-        for index, node in enumerate(context_nodes, start=1)
-    )
+    lines = []
+    for index, node in enumerate(context_nodes, start=1):
+        fields = [f"{index}. node_id={node['node_id']}"]
+        if "subgraph_rank" in node:
+            fields.extend([f"subgraph={node['subgraph_rank']}", f"score={node['final_score']:.4f}"])
+        fields.extend([f"rel={node['rel']:.4f}", f"bbox={node['bbox']}", f"text={node['text']}"])
+        lines.append(" | ".join(fields))
+    return "\n".join(lines)
 
 
 def count_context_tokens(tokenizer: Any, context_nodes: list[dict[str, Any]]) -> int:
     return len(tokenizer.encode(format_context_nodes(context_nodes), add_special_tokens=False))
 
 
-def build_vlm_prompt(query: str, context_nodes: list[dict[str, Any]], crop_paths: list[tuple[str, Path]]) -> str:
+def build_vlm_prompt(
+    query: str, context_nodes: list[dict[str, Any]], crop_paths: list[tuple[str, Path]], *, flat_ocr: bool = False
+) -> str:
     lines: list[str] = []
+    context_label = "OCR context" if flat_ocr else "OCR subgraph context"
 
     # 🔒 Strong system instruction
     lines.append("You are a strict Visual Question Answering (VQA) assistant.")
-    lines.append("Your task is to answer the question using ONLY the provided image and OCR subgraph context.")
+    lines.append(f"Your task is to answer the question using ONLY the provided image and {context_label}.")
     lines.append("")
     lines.append("CRITICAL RULES:")
     lines.append("- Do NOT use any external knowledge, prior knowledge, or assumptions.")
@@ -82,7 +87,7 @@ def build_vlm_prompt(query: str, context_nodes: list[dict[str, Any]], crop_paths
     else:
         lines.append("- No OCR crops provided. Only the original image is available.")
     lines.append("")
-    lines.append("OCR SUBGRAPH CONTEXT:")
+    lines.append(f"{context_label.upper()}:")
     if not context_nodes:
         lines.append("- No OCR nodes retrieved.")
     else:

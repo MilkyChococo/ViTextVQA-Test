@@ -4,6 +4,7 @@
 Modes:
 - model_only
 - model_ocr
+- topk_ocr
 - spatial_graph_conf
 - cse_no_hub
 - cse_with_hub
@@ -46,13 +47,19 @@ from process.text_preprocess import preprocess_query_text  # noqa: E402
 from spatial_graph.io_utils import load_rows  # noqa: E402
 from utils.config import GraphConfig  # noqa: E402
 from utils.efficiency import peak_memory, start_memory_measurement  # noqa: E402
-from utils.prompts import build_image_only_prompt, build_ocr_prompt, build_vlm_prompt  # noqa: E402
+from utils.prompts import (  # noqa: E402
+    build_image_only_prompt,
+    build_ocr_prompt,
+    build_vlm_prompt,
+    count_context_tokens,
+)
 
 from cse_no_hub import MODE as CSE_NO_HUB_MODE  # noqa: E402
 from cse_with_hub import MODE as CSE_WITH_HUB_MODE  # noqa: E402
 from model_ocr import MODE as MODEL_OCR_MODE  # noqa: E402
 from model_only import MODE as MODEL_ONLY_MODE  # noqa: E402
 from spatial_graph_conf import MODE as SPATIAL_GRAPH_CONF_MODE  # noqa: E402
+from topk_ocr import MODE as TOPK_OCR_MODE  # noqa: E402
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -61,6 +68,7 @@ MODES = {
     for item in (
         MODEL_ONLY_MODE,
         MODEL_OCR_MODE,
+        TOPK_OCR_MODE,
         SPATIAL_GRAPH_CONF_MODE,
         CSE_NO_HUB_MODE,
         CSE_WITH_HUB_MODE,
@@ -74,7 +82,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--test-json", default="vitextvqa/ViTextVQA_images/ViTextVQA_test.json")
     parser.add_argument("--graph-root", default="outputs/graph_test")
     parser.add_argument("--model", default=DEFAULT_QWEN_MODEL_NAME)
-    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--top-k", type=int, help="OCR nodes for topk_ocr (8), otherwise seed nodes (5).")
     parser.add_argument("--hops", type=int, default=3)
     parser.add_argument("--top-m", type=int, default=5)
     parser.add_argument("--threshold", type=float, default=0.35)
@@ -95,7 +103,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text-retrieval-device", default="cuda")
     parser.add_argument("--clip-retrieval-device", default="cuda")
     parser.add_argument("--resume", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.top_k is None:
+        args.top_k = MODES[args.mode].get("default_top_k", 5)
+    if args.mode == "topk_ocr" and (args.top_k < 1 or args.max_crops < 1):
+        parser.error("topk_ocr requires positive --top-k and --max-crops")
+    return args
 
 
 def load_test_payload(path: Path) -> dict[str, Any]:
@@ -163,26 +176,26 @@ def load_graph_bundle(config: GraphConfig) -> tuple[dict[str, Any], np.ndarray, 
     return graph_enriched, text_embeddings, crop_embeddings
 
 
-def graph_node_to_context(node: dict[str, Any], rank: int, score: float) -> dict[str, Any]:
-    return {
-        "subgraph_rank": rank,
-        "subgraph_score": score,
+def graph_node_to_context(node: dict[str, Any], rank: int | None, score: float) -> dict[str, Any]:
+    context = {
         "node_id": str(node.get("node_id", "")),
         "text": safe_text(node.get("text", "")),
         "bbox": node.get("bbox"),
         "crop_bbox": node.get("crop_bbox"),
         "final_score": score,
-        "rel": float(node.get("rel", score) or 0.0),
+        "rel": score,
         "crop_path": node.get("crop_path"),
     }
+    if rank is not None:
+        context.update(subgraph_rank=rank, subgraph_score=score)
+    return context
 
 
-def build_graph_conf_context_nodes(
+def rank_ocr_nodes(
     *,
     graph_enriched: dict[str, Any],
     text_embeddings: np.ndarray,
     crop_embeddings: np.ndarray,
-    query: str,
     query_for_embedding: str,
     config: GraphConfig,
     args: argparse.Namespace,
@@ -191,8 +204,6 @@ def build_graph_conf_context_nodes(
     text_device: str,
     image_device: str,
 ) -> list[dict[str, Any]]:
-    del query
-
     rel_scores = build_query_relevance_scores(
         query_for_embedding=query_for_embedding,
         text_embeddings=text_embeddings,
@@ -219,50 +230,38 @@ def build_graph_conf_context_nodes(
     selected: list[dict[str, Any]] = []
     seen: set[str] = set()
     for seed_rank, seed in enumerate(seeds, start=1):
-        seed_node = dict(node_index.get(seed.node_id, {}))
+        seed_node = node_index.get(seed.node_id)
         if not seed_node or seed.node_id in seen:
             continue
-        seed_node["rel"] = seed.rel
-        selected.append(graph_node_to_context(seed_node, seed_rank, seed.rel))
+        rank = None if args.mode == "topk_ocr" else seed_rank
+        selected.append(graph_node_to_context(seed_node, rank, seed.rel))
         seen.add(seed.node_id)
     return selected
 
 
-def build_context_for_mode(
+def retrieve_context_nodes(
     *,
     mode: dict[str, Any],
     config: GraphConfig,
     question: str,
     args: argparse.Namespace,
-    graph_bundle: tuple[dict[str, Any], np.ndarray, np.ndarray] | None,
+    graph_bundle: tuple[dict[str, Any], np.ndarray, np.ndarray],
     text_embedder: Any | None,
     clip_bundle: tuple[Any, Any] | None,
     text_device: str,
     image_device: str,
-) -> tuple[str, list[dict[str, Any]], list[tuple[str, Path]]]:
+) -> list[dict[str, Any]]:
     strategy = str(mode["strategy"])
-    crop_paths: list[tuple[str, Path]] = []
-
-    if strategy == "image_only":
-        return build_image_only_prompt(question), [], []
-
-    if strategy == "ocr_text":
-        rows = load_rows(config.ocr_jsonl_path) if config.ocr_jsonl_path.exists() else []
-        return build_ocr_prompt(question, rows, max_ocr_lines=args.max_ocr_lines), [], []
-
-    if graph_bundle is None:
-        raise ValueError(f"Mode {mode['name']} requires a prebuilt graph bundle.")
     graph_enriched, text_embeddings, crop_embeddings = graph_bundle
     query_for_embedding = preprocess_query_text(config, question)
 
-    if strategy == "graph_conf":
+    if strategy in {"graph_conf", "topk_ocr"}:
         if text_embedder is None or clip_bundle is None:
-            raise ValueError("graph_conf requires retrieval models.")
-        context_nodes = build_graph_conf_context_nodes(
+            raise ValueError(f"{strategy} requires retrieval models.")
+        return rank_ocr_nodes(
             graph_enriched=graph_enriched,
             text_embeddings=text_embeddings,
             crop_embeddings=crop_embeddings,
-            query=question,
             query_for_embedding=query_for_embedding,
             config=config,
             args=args,
@@ -301,23 +300,13 @@ def build_context_for_mode(
             preloaded_text_embedder=text_embedder,
             preloaded_clip=clip_bundle,
         )
-        context_nodes = collect_context_nodes(
+        return collect_context_nodes(
             cse_payload=cse_payload,
             max_subgraphs=args.max_subgraphs,
             max_nodes_per_subgraph=args.max_nodes_per_subgraph,
         )
     else:
         raise ValueError(f"Unknown ablation strategy: {strategy}")
-
-    runtime_crops_dir = config.output_dir / f"ablation_{mode['name']}_runtime_crops"
-    crop_paths = collect_crop_paths(
-        context_nodes,
-        image_path=config.image_path,
-        runtime_crops_dir=runtime_crops_dir,
-        max_crops=args.max_crops,
-    )
-    prompt = build_vlm_prompt(question, context_nodes=context_nodes, crop_paths=crop_paths)
-    return prompt, context_nodes, crop_paths
 
 
 def default_output_path(repo_root: Path, mode_name: str) -> Path:
@@ -370,7 +359,7 @@ def main() -> None:
     graph_cache: OrderedDict[str, tuple[dict[str, Any], np.ndarray, np.ndarray]] = OrderedDict()
 
     latency_path = None
-    if args.mode == "model_only":
+    if args.mode in {"model_only", "topk_ocr"}:
         latency_path = output_path.with_suffix(".latency.jsonl")
         latency_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.resume or not output_path.exists():
@@ -400,7 +389,8 @@ def main() -> None:
             image_filename=image_filename,
             output_root=graph_root,
         )
-        graph_bundle = None
+        context_nodes = []
+        retrieval_ms = None
         crop_paths: list[tuple[str, Path]] = []
         runtime_crops_dir = config.output_dir / f"ablation_{mode['name']}_runtime_crops"
 
@@ -413,19 +403,31 @@ def main() -> None:
                             graph_cache.popitem(last=False)
                 else:
                     graph_cache.move_to_end(image_id)
-                graph_bundle = graph_cache[image_id]
-
-            prompt, _, crop_paths = build_context_for_mode(
-                mode=mode,
-                config=config,
-                question=question,
-                args=args,
-                graph_bundle=graph_bundle,
-                text_embedder=text_embedder,
-                clip_bundle=clip_bundle,
-                text_device=text_device,
-                image_device=image_device,
-            )
+                context_nodes = retrieve_context_nodes(
+                    mode=mode,
+                    config=config,
+                    question=question,
+                    args=args,
+                    graph_bundle=graph_cache[image_id],
+                    text_embedder=text_embedder,
+                    clip_bundle=clip_bundle,
+                    text_device=text_device,
+                    image_device=image_device,
+                )
+                if latency_path is not None:
+                    retrieval_ms = (perf_counter() - query_start) * 1000
+                crop_paths = collect_crop_paths(
+                    context_nodes,
+                    image_path=config.image_path,
+                    runtime_crops_dir=runtime_crops_dir,
+                    max_crops=args.max_crops,
+                )
+                prompt = build_vlm_prompt(question, context_nodes, crop_paths, flat_ocr=args.mode == "topk_ocr")
+            elif mode["strategy"] == "ocr_text":
+                rows = load_rows(config.ocr_jsonl_path) if config.ocr_jsonl_path.exists() else []
+                prompt = build_ocr_prompt(question, rows, max_ocr_lines=args.max_ocr_lines)
+            else:
+                prompt = build_image_only_prompt(question)
             answer = generate_with_qwen(
                 model=qwen_model,
                 processor=qwen_processor,
@@ -441,11 +443,20 @@ def main() -> None:
                     "mode": args.mode,
                     "annotation_id": ann_id,
                     "image_id": image_id,
-                    "retrieval_latency_ms": None,
-                    "retrieved_context_tokens": 0,
+                    "retrieval_latency_ms": retrieval_ms,
+                    "retrieved_context_tokens": count_context_tokens(
+                        qwen_processor.tokenizer, context_nodes
+                    ) if context_nodes else 0,
                     **peak_memory(devices),
                     "end_to_end_latency_ms": end_to_end_ms,
                 }
+                if args.mode == "topk_ocr":
+                    metrics.update(
+                        top_k=args.top_k,
+                        max_crops=args.max_crops,
+                        evidence_nodes=len(context_nodes),
+                        evidence_crops=len(crop_paths),
+                    )
             answer_by_ann_id[ann_id] = answer
             processed += 1
         except Exception as exc:
